@@ -5,221 +5,268 @@
 
 #define MIN_SIZE 5
 #define MAX_SIZE 28
-#define CELL 24          /* pixels per cell */
-#define BAR 56           /* height of the text bar */
-#define MARGIN 16        /* space around the board */
-#define SCREEN_W (MAX_SIZE * CELL + 2 * MARGIN)
-#define SCREEN_H (MAX_SIZE * CELL + BAR + 2 * MARGIN)
-#define FONT_FILE "assets/font.ttf"
-#define PX 3             /* size of one art pixel */
-#define COLOR_COUNT 4
-#define LEVEL_COUNT 3
-#define RATE 22050       /* audio samples per second */
-#define MENU_ROWS 4
-#define WIN_FOOD 10      /* food needed to win */
+#define CELL 24                 /* pixels per map cell */
+#define TOP_BAR 56              /* space for the score text */
+#define SCREEN_W (MAX_SIZE * CELL + 32)
+#define SCREEN_H (MAX_SIZE * CELL + TOP_BAR + 32)
+#define WIN_FOOD 10             /* food needed to win */
+#define SOUND_RATE 22050        /* audio samples per second */
 
-typedef enum { EMPTY, SNAKE, FOOD, OBSTACLE } Cell;
-typedef enum { PLAYING, WON, LOST } State;
+/* What a map cell can contain */
+enum { EMPTY, SNAKE, FOOD, ROCK };
+
+/* Which screen we are on */
+enum { MENU, PLAYING, WON, LOST };
+
 typedef struct { int x, y; } Point;
 
+/* Everything about the game lives in this struct,
+   so we do not need any global variables. */
 typedef struct {
+    int screen;             /* MENU, PLAYING, WON or LOST */
+
+    /* menu settings: [0] width, [1] length, [2] color, [3] level */
+    int setting[4];
+    int selected;           /* which menu row is highlighted */
+
+    /* the map and the snake */
     int width, height;
-    Cell **map;
-    Point *body;     /* body[0] is the head */
+    int **map;              /* map[y][x] */
+    Point *body;            /* body[0] is the head */
     int length;
-    Point dir;       /* direction of the last move */
-    Point next;      /* direction requested by the player */
+    Point dir;              /* direction of the last move */
+    Point next;             /* direction the player asked for */
     int eaten;
-    float tick;      /* seconds per move; smaller = faster */
-    State state;
+    float tick;             /* seconds per move (smaller = faster) */
+    float timer;            /* time since the last move */
+
+    /* font and sounds */
+    Font font;
+    int hasFont;
+    Sound eatSound, dieSound, music;
 } Game;
 
-typedef struct { Sound eat, die, music; } Audio;
+/* ================= Map ================= */
 
-void freeMap(Cell **map, int height)
+void freeMap(int **map, int height)
 {
-    for (int y = 0; y < height; y++) free(map[y]);
+    for (int y = 0; y < height; y++)
+        free(map[y]);
     free(map);
 }
 
-/* Allocate a height x width grid. Access cells as map[y][x]. */
-Cell **createMap(int width, int height)
+/* Make a height x width map filled with EMPTY. Returns NULL on failure. */
+int **createMap(int width, int height)
 {
-    Cell **map = malloc(height * sizeof *map);
+    int **map = malloc(height * sizeof(int *));
     if (map == NULL) return NULL;
     for (int y = 0; y < height; y++) {
-        map[y] = malloc(width * sizeof *map[y]);
+        map[y] = malloc(width * sizeof(int));
         if (map[y] == NULL) {
-            freeMap(map, y);
+            freeMap(map, y);        /* free the rows we already made */
             return NULL;
         }
-        for (int x = 0; x < width; x++) map[y][x] = EMPTY;
+        for (int x = 0; x < width; x++)
+            map[y][x] = EMPTY;
     }
     return map;
 }
 
-/* Put an item on a random empty cell (the map must have one). */
-void placeRandom(Cell **map, int width, int height, Cell item)
+/* Put an item on a random empty cell. */
+void placeRandom(Game *g, int item)
 {
     int x, y;
     do {
-        x = rand() % width;
-        y = rand() % height;
-    } while (map[y][x] != EMPTY);
-    map[y][x] = item;
+        x = rand() % g->width;
+        y = rand() % g->height;
+    } while (g->map[y][x] != EMPTY);
+    g->map[y][x] = item;
 }
 
-/* ---------- Game ---------- */
+/* ================= Game rules ================= */
 
-/* Set up a new game. Returns 0 if memory allocation fails. */
-int initGame(Game *game, int width, int height, int level)
+/* Start a new round using the menu settings. Returns 0 if malloc fails. */
+int startGame(Game *g)
 {
-    const float ticks[LEVEL_COUNT] = { 0.22f, 0.16f, 0.11f };
-    const int areaPerRock[LEVEL_COUNT] = { 30, 16, 10 };
-    game->tick = ticks[level];
-    game->width = width;
-    game->height = height;
-    game->map = createMap(width, height);
-    if (game->map == NULL) return 0;
-    game->body = malloc(width * height * sizeof *game->body);
-    if (game->body == NULL) {
-        freeMap(game->map, height);
+    const float ticks[3] = { 0.22f, 0.16f, 0.11f };   /* easy, medium, hard */
+    const int cellsPerRock[3] = { 30, 16, 10 };       /* hard = more rocks  */
+    int level = g->setting[3];
+
+    g->width = g->setting[0];
+    g->height = g->setting[1];
+    g->map = createMap(g->width, g->height);
+    if (g->map == NULL) return 0;
+    g->body = malloc(g->width * g->height * sizeof(Point));
+    if (g->body == NULL) {
+        freeMap(g->map, g->height);
         return 0;
     }
-    game->length = 1;
-    game->body[0] = (Point){ width / 2, height / 2 };
-    game->dir = game->next = (Point){ 0, 0 }; /* wait for first key */
-    game->eaten = 0;
-    game->state = PLAYING;
 
-    game->map[height / 2][width / 2] = SNAKE;
-    /* reserve the 3x3 start area so no rock appears next to the snake */
-    for (int y = height / 2 - 1; y <= height / 2 + 1; y++)
-        for (int x = width / 2 - 1; x <= width / 2 + 1; x++)
-            game->map[y][x] = SNAKE;
-    for (int i = 0; i < width * height / areaPerRock[level]; i++)
-        placeRandom(game->map, width, height, OBSTACLE);
-    for (int y = height / 2 - 1; y <= height / 2 + 1; y++)
-        for (int x = width / 2 - 1; x <= width / 2 + 1; x++)
-            game->map[y][x] = EMPTY;
-    game->map[height / 2][width / 2] = SNAKE;
-    placeRandom(game->map, width, height, FOOD);
+    g->tick = ticks[level];
+    g->timer = 0;
+    g->eaten = 0;
+    g->length = 1;
+    g->dir = (Point){ 0, 0 };           /* stand still until the first key */
+    g->next = (Point){ 0, 0 };
+    g->screen = PLAYING;
+
+    /* rocks */
+    int rocks = g->width * g->height / cellsPerRock[level];
+    for (int i = 0; i < rocks; i++)
+        placeRandom(g, ROCK);
+
+    /* clear the 3x3 area around the start so we never spawn next to a rock */
+    int cx = g->width / 2, cy = g->height / 2;
+    for (int y = cy - 1; y <= cy + 1; y++)
+        for (int x = cx - 1; x <= cx + 1; x++)
+            g->map[y][x] = EMPTY;
+
+    g->body[0] = (Point){ cx, cy };
+    g->map[cy][cx] = SNAKE;
+    placeRandom(g, FOOD);
     return 1;
 }
 
-void freeGame(Game *game)
+void freeGame(Game *g)
 {
-    freeMap(game->map, game->height);
-    free(game->body);
+    freeMap(g->map, g->height);
+    free(g->body);
 }
 
-/* Change direction, but never let a long snake reverse into itself. */
-void turn(Game *game, int dx, int dy)
+/* The round is over: show the result screen and play the matching sound. */
+void finishRound(Game *g, int result)
 {
-    if (game->length > 1 && dx == -game->dir.x && dy == -game->dir.y) return;
-    game->next = (Point){ dx, dy };
+    g->screen = result;
+    StopSound(g->music);
+    if (result == LOST) PlaySound(g->dieSound);
 }
 
-/* Move one step and apply collision, eating and winning rules. */
-void moveSnake(Game *game)
+/* Ask to turn, but a snake longer than 1 cannot reverse into itself. */
+void turn(Game *g, int dx, int dy)
 {
-    game->dir = game->next;
-    if (game->dir.x == 0 && game->dir.y == 0) return;
+    if (g->length > 1 && dx == -g->dir.x && dy == -g->dir.y) return;
+    g->next = (Point){ dx, dy };
+}
 
-    Point head = { game->body[0].x + game->dir.x,
-                   game->body[0].y + game->dir.y };
-    if (head.x < 0 || head.x >= game->width ||
-        head.y < 0 || head.y >= game->height) {
-        game->state = LOST;
+void readMoveKeys(Game *g)
+{
+    if (IsKeyPressed(KEY_W)) turn(g, 0, -1);
+    if (IsKeyPressed(KEY_S)) turn(g, 0, 1);
+    if (IsKeyPressed(KEY_A)) turn(g, -1, 0);
+    if (IsKeyPressed(KEY_D)) turn(g, 1, 0);
+}
+
+/* Move the snake one cell. */
+void moveSnake(Game *g)
+{
+    g->dir = g->next;
+    if (g->dir.x == 0 && g->dir.y == 0) return;
+
+    Point head = { g->body[0].x + g->dir.x, g->body[0].y + g->dir.y };
+
+    /* hit the wall */
+    if (head.x < 0 || head.x >= g->width || head.y < 0 || head.y >= g->height) {
+        finishRound(g, LOST);
         return;
     }
 
-    int ate = game->map[head.y][head.x] == FOOD;
+    int ate = (g->map[head.y][head.x] == FOOD);
     if (ate) {
-        game->length++;
-    } else { /* the tail leaves first, so the head may take its cell */
-        Point tail = game->body[game->length - 1];
-        game->map[tail.y][tail.x] = EMPTY;
+        g->length++;
+    } else {
+        /* the tail leaves its cell first, so the head may move into it */
+        Point tail = g->body[g->length - 1];
+        g->map[tail.y][tail.x] = EMPTY;
     }
 
-    Cell target = game->map[head.y][head.x];
-    if (target == SNAKE || target == OBSTACLE) {
-        game->state = LOST;
+    /* hit a rock or itself */
+    int target = g->map[head.y][head.x];
+    if (target == SNAKE || target == ROCK) {
+        finishRound(g, LOST);
         return;
     }
 
-    for (int i = game->length - 1; i > 0; i--)
-        game->body[i] = game->body[i - 1];
-    game->body[0] = head;
-    game->map[head.y][head.x] = SNAKE;
+    /* every body part moves to where the part in front of it was */
+    for (int i = g->length - 1; i > 0; i--)
+        g->body[i] = g->body[i - 1];
+    g->body[0] = head;
+    g->map[head.y][head.x] = SNAKE;
 
     if (ate) {
-        game->eaten++;
-        if (game->eaten >= WIN_FOOD)
-            game->state = WON;
+        g->eaten++;
+        PlaySound(g->eatSound);
+        if (g->eaten >= WIN_FOOD)
+            finishRound(g, WON);
         else
-            placeRandom(game->map, game->width, game->height, FOOD);
+            placeRandom(g, FOOD);
     }
 }
 
-/* ---------- Input and screen ---------- */
+/* ================= Menu ================= */
 
-void handleInput(Game *game)
+/* Change the selected setting by step (-1 or +1). */
+void changeSetting(Game *g, int step)
 {
-    int key;
-    while ((key = GetKeyPressed()) != 0) {
-        if (key == KEY_W) turn(game, 0, -1);
-        if (key == KEY_S) turn(game, 0, 1);
-        if (key == KEY_A) turn(game, -1, 0);
-        if (key == KEY_D) turn(game, 1, 0);
+    int row = g->selected;
+    int value = g->setting[row] + step;
+
+    if (row < 2) {                              /* width / length */
+        if (value >= MIN_SIZE && value <= MAX_SIZE)
+            g->setting[row] = value;
+    } else {                                    /* color (4) / level (3) */
+        int count = (row == 2) ? 4 : 3;
+        g->setting[row] = (value + count) % count;   /* wrap around */
     }
 }
 
-/* ---------- Pixel block art ---------- */
-
-/* Centered text with a thick outline and a drop shadow. */
-void drawCentered(Font font, const char *text, float y, float size, Color color)
+void updateMenu(Game *g)
 {
-    float x = (int)((SCREEN_W - MeasureTextEx(font, text, size, 2).x) / 2);
-    float o = size >= 40 ? 4 : 2; /* outline thickness */
-    Color ink = { 40, 24, 16, 255 };
-    DrawTextEx(font, text, (Vector2){ x + o * 2, y + o * 2 }, size, 2,
-               Fade(BLACK, 0.4f));
-    for (int dy = -1; dy <= 1; dy++)
-        for (int dx = -1; dx <= 1; dx++)
-            DrawTextEx(font, text, (Vector2){ x + dx * o, y + dy * o },
-                       size, 2, ink);
-    DrawTextEx(font, text, (Vector2){ x, y }, size, 2, color);
+    if (IsKeyPressed(KEY_W)) g->selected = (g->selected + 3) % 4;
+    if (IsKeyPressed(KEY_S)) g->selected = (g->selected + 1) % 4;
+    if (IsKeyPressed(KEY_A)) changeSetting(g, -1);
+    if (IsKeyPressed(KEY_D)) changeSetting(g, 1);
 }
 
-/* A raised block face: light top-left edges, dark bottom-right edges. */
-void drawBlock(int x, int y, int w, int h, Color base)
+/* ================= Drawing ================= */
+
+Color teamColor(int index)
 {
-    DrawRectangle(x, y, w, h, base);
-    DrawRectangle(x, y, w, PX, Fade(WHITE, 0.35f));
-    DrawRectangle(x, y, PX, h, Fade(WHITE, 0.25f));
-    DrawRectangle(x, y + h - PX, w, PX, Fade(BLACK, 0.35f));
-    DrawRectangle(x + w - PX, y, PX, h, Fade(BLACK, 0.25f));
+    const Color colors[4] = {
+        { 70, 180, 65, 255 },       /* green  */
+        { 50, 140, 220, 255 },      /* blue   */
+        { 230, 100, 160, 255 },     /* pink   */
+        { 230, 180, 40, 255 }       /* gold   */
+    };
+    return colors[index];
 }
 
-/* Speckled tile; the pattern depends only on (x, y) so it never flickers. */
-void drawNoise(int px, int py, int x, int y, Color base)
+/* Text with a dark outline, centered on the screen. */
+void drawText(Game *g, const char *text, int y, int size, Color color)
 {
-    DrawRectangle(px, py, CELL, CELL, base);
-    for (int j = 0; j < CELL / PX; j++) {
-        for (int i = 0; i < CELL / PX; i++) {
-            int n = (x * 131 + y * 71 + i * 29 + j * 53 + i * j * 7) % 13;
-            if (n < 2)
-                DrawRectangle(px + i * PX, py + j * PX, PX, PX,
-                              Fade(n ? WHITE : BLACK, 0.13f));
-        }
-    }
+    int x = (SCREEN_W - (int)MeasureTextEx(g->font, text, size, 2).x) / 2;
+    Color outline = { 40, 24, 16, 255 };
+
+    for (int dx = -2; dx <= 2; dx += 2)
+        for (int dy = -2; dy <= 2; dy += 2)
+            DrawTextEx(g->font, text, (Vector2){ x + dx, y + dy },
+                       size, 2, outline);
+    DrawTextEx(g->font, text, (Vector2){ x, y }, size, 2, color);
 }
 
-/* 8x8 pixel apple: each letter is one art pixel. */
+/* A square with light edges on top-left and dark edges on bottom-right. */
+void drawBlock(int x, int y, int w, int h, Color color)
+{
+    DrawRectangle(x, y, w, h, color);
+    DrawRectangle(x, y, w, 3, Fade(WHITE, 0.35f));          /* top    */
+    DrawRectangle(x, y, 3, h, Fade(WHITE, 0.25f));          /* left   */
+    DrawRectangle(x, y + h - 3, w, 3, Fade(BLACK, 0.35f));  /* bottom */
+    DrawRectangle(x + w - 3, y, 3, h, Fade(BLACK, 0.25f));  /* right  */
+}
+
+/* Apple drawn from an 8x8 picture. Each letter is a 3x3 pixel square. */
 void drawApple(int px, int py)
 {
-    const char *art[8] = {
+    const char *picture[8] = {
         "....s...",
         "...sgg..",
         ".kksskk.",
@@ -229,47 +276,42 @@ void drawApple(int px, int py)
         ".krrrrk.",
         "..kkkk.."
     };
-    for (int j = 0; j < 8; j++) {
-        for (int i = 0; i < 8; i++) {
+    for (int row = 0; row < 8; row++) {
+        for (int col = 0; col < 8; col++) {
             Color c;
-            switch (art[j][i]) {
-            case 'k': c = (Color){ 92, 14, 22, 255 };    break;
-            case 'r': c = (Color){ 222, 44, 44, 255 };   break;
-            case 'w': c = (Color){ 255, 190, 180, 255 }; break;
-            case 's': c = (Color){ 96, 62, 32, 255 };    break;
-            case 'g': c = (Color){ 110, 200, 60, 255 };  break;
-            default: continue;
-            }
-            DrawRectangle(px + i * PX, py + j * PX, PX, PX, c);
+            char letter = picture[row][col];
+            if (letter == 'k') c = (Color){ 92, 14, 22, 255 };        /* outline   */
+            else if (letter == 'r') c = (Color){ 222, 44, 44, 255 };  /* red       */
+            else if (letter == 'w') c = (Color){ 255, 190, 180, 255 };/* highlight */
+            else if (letter == 's') c = (Color){ 96, 62, 32, 255 };   /* stem      */
+            else if (letter == 'g') c = (Color){ 110, 200, 60, 255 }; /* leaf      */
+            else continue;                                            /* '.' = empty */
+            DrawRectangle(px + col * 3, py + row * 3, 3, 3, c);
         }
     }
 }
 
-Color skinColor(int index)
+void drawRock(int px, int py)
 {
-    const Color colors[COLOR_COUNT] = {
-        { 70, 180, 65, 255 }, { 50, 140, 220, 255 },
-        { 230, 100, 160, 255 }, { 230, 180, 40, 255 }
-    };
-    return colors[index];
+    drawBlock(px, py, CELL, CELL, (Color){ 125, 125, 128, 255 });
+    DrawRectangle(px + 6, py + 6, 6, 6, Fade(BLACK, 0.2f));
 }
 
-/* One cube-shaped snake segment. */
 void drawSegment(int px, int py, int color)
 {
-    drawBlock(px, py, CELL, CELL, skinColor(color));
-    DrawRectangle(px + 9, py + 9, PX * 2, PX * 2, Fade(BLACK, 0.15f));
+    drawBlock(px, py, CELL, CELL, teamColor(color));
+    DrawRectangle(px + 9, py + 9, 6, 6, Fade(BLACK, 0.15f));
 }
 
-/* Head with square eyes looking in direction d. */
+/* The head is a segment with two eyes that look in direction d. */
 void drawHead(int px, int py, Point d, int color)
 {
-    if (d.x == 0 && d.y == 0) d = (Point){ 1, 0 };
+    if (d.x == 0 && d.y == 0) d = (Point){ 1, 0 };      /* default: face right */
     drawSegment(px, py, color);
-    int cx = px + CELL / 2, cy = py + CELL / 2;
-    if ((int)(GetTime() * 2) % 2) /* flicking tongue */
-        DrawRectangle(cx + d.x * 15 - 2, cy + d.y * 15 - 2, 5, 5, PINK);
-    for (int side = -1; side <= 1; side += 2) {
+
+    int cx = px + CELL / 2;
+    int cy = py + CELL / 2;
+    for (int side = -1; side <= 1; side += 2) {         /* left eye, right eye */
         int ex = cx + d.x * 4 - d.y * side * 6;
         int ey = cy + d.y * 4 + d.x * side * 6;
         DrawRectangle(ex - 4, ey - 4, 8, 8, WHITE);
@@ -277,221 +319,217 @@ void drawHead(int px, int py, Point d, int color)
     }
 }
 
-void drawSnake(const Game *game, int left, int top, int color)
-{
-    for (int i = game->length - 1; i > 0; i--)
-        drawSegment(left + game->body[i].x * CELL,
-                    top + game->body[i].y * CELL, color);
-    drawHead(left + game->body[0].x * CELL,
-             top + game->body[0].y * CELL, game->dir, color);
-}
-
-/* A cloud built from rectangles. */
-void drawCloud(int x, int y)
-{
-    Color white = Fade(WHITE, 0.9f);
-    DrawRectangle(x, y + 16, 112, 24, white);
-    DrawRectangle(x + 16, y, 48, 16, white);
-    DrawRectangle(x + 64, y + 8, 32, 8, white);
-    DrawRectangle(x + 8, y + 40, 96, 6, Fade(SKYBLUE, 0.6f));
-}
-
-void drawTree(int x, int ground)
-{
-    drawBlock(x + CELL, ground - 3 * CELL, CELL, 3 * CELL,
-              (Color){ 112, 78, 44, 255 });
-    for (int j = 0; j < 3; j++)
-        for (int i = (j == 0); i < 3 - (j == 0); i++)
-            drawNoise(x + i * CELL, ground - (6 - j) * CELL, i, j,
-                      (Color){ 46, 112, 48, 255 });
-}
-
-/* Sky, sun, moving clouds, hills, trees, flowers and dirt. */
+/* Sky, sun, moving clouds, hills and ground. */
 void drawBackground(void)
 {
     int ground = SCREEN_H - 5 * CELL;
+
     DrawRectangleGradientV(0, 0, SCREEN_W, SCREEN_H,
                            (Color){ 82, 156, 232, 255 },
                            (Color){ 190, 228, 250, 255 });
     drawBlock(SCREEN_W - 110, 36, 64, 64, (Color){ 255, 222, 80, 255 });
-    for (int i = 0; i < 4; i++) {
-        int x = (int)(GetTime() * (10 + i * 4) + i * 230)
-                % (SCREEN_W + 140) - 130;
-        drawCloud(x, 30 + (i * 97) % 220);
+
+    for (int i = 0; i < 4; i++) {           /* clouds drift to the right */
+        int x = (int)(GetTime() * (10 + i * 4) + i * 230) % (SCREEN_W + 140) - 130;
+        int y = 30 + (i * 97) % 220;
+        DrawRectangle(x, y + 16, 112, 24, Fade(WHITE, 0.9f));
+        DrawRectangle(x + 16, y, 48, 16, Fade(WHITE, 0.9f));
     }
-    for (int x = 0; x * CELL < SCREEN_W; x++) { /* stepped hills */
+
+    for (int x = 0; x * CELL < SCREEN_W; x++) {         /* hills */
         int steps = 3 + abs(x % 14 - 7) / 2;
         DrawRectangle(x * CELL, ground - steps * CELL, CELL, steps * CELL,
                       (Color){ 112, 176, 112, 255 });
     }
-    drawTree(24, ground);
-    drawTree(SCREEN_W - 96, ground);
-    for (int y = 0; y < 5; y++) {
-        for (int x = 0; x * CELL < SCREEN_W; x++) {
-            Color base = y == 0 ? (Color){ 90, 168, 62, 255 }
-                                : (Color){ 122, 86, 56, 255 };
-            drawNoise(x * CELL, ground + y * CELL, x, y, base);
-        }
-    }
-    for (int x = 1; x * CELL < SCREEN_W; x += 4) { /* flowers */
-        int px = x * CELL;
-        DrawRectangle(px + 10, ground - 9, 3, 9, DARKGREEN);
-        DrawRectangle(px + 7, ground - 15, 9, 9, x % 8 == 1 ? RED : YELLOW);
-        DrawRectangle(px + 10, ground - 12, 3, 3, WHITE);
-    }
+
+    DrawRectangle(0, ground, SCREEN_W, 5 * CELL, (Color){ 122, 86, 56, 255 });
+    DrawRectangle(0, ground, SCREEN_W, CELL, (Color){ 90, 168, 62, 255 });
 }
 
-void drawMenu(Font font, const int values[], int selected)
+void drawMenu(Game *g)
 {
-    const char *colorNames[COLOR_COUNT] = { "GREEN", "BLUE", "PINK", "GOLD" };
-    const char *levelNames[LEVEL_COUNT] = { "EASY", "MEDIUM", "HARD" };
-    float bob = (int)(GetTime() * 3) % 2 * 4; /* bouncing title */
+    const char *colorNames[4] = { "GREEN", "BLUE", "PINK", "GOLD" };
+    const char *levelNames[3] = { "EASY", "MEDIUM", "HARD" };
+    int bounce = (int)(GetTime() * 3) % 2 * 4;          /* title jumps up/down */
 
-    drawCentered(font, "BLOCK SNAKE", 70 + bob, 48,
-                 (Color){ 170, 240, 80, 255 });
+    drawText(g, "BLOCK SNAKE", 70 + bounce, 48, (Color){ 170, 240, 80, 255 });
     drawBlock(90, 160, SCREEN_W - 180, 304, Fade(BROWN, 0.9f));
-    for (int row = 0; row < MENU_ROWS; row++) {
+
+    for (int row = 0; row < 4; row++) {
         int y = 180 + row * 70;
-        drawBlock(110, y, SCREEN_W - 220, 54,
-                  row == selected ? (Color){ 90, 120, 190, 255 }
-                                  : (Color){ 115, 115, 115, 255 });
+        Color box = (row == g->selected) ? (Color){ 90, 120, 190, 255 }
+                                         : (Color){ 115, 115, 115, 255 };
+        drawBlock(110, y, SCREEN_W - 220, 54, box);
+
         const char *text;
-        if (row == 0) text = TextFormat("WIDTH  < %d >", values[0]);
-        else if (row == 1) text = TextFormat("LENGTH  < %d >", values[1]);
-        else if (row == 2)
-            text = TextFormat("COLOR  < %s >", colorNames[values[2]]);
-        else text = TextFormat("LEVEL  < %s >", levelNames[values[3]]);
-        drawCentered(font, text, y + 19, 16,
-                     row == selected ? YELLOW : RAYWHITE);
+        if (row == 0) text = TextFormat("WIDTH  < %d >", g->setting[0]);
+        else if (row == 1) text = TextFormat("LENGTH  < %d >", g->setting[1]);
+        else if (row == 2) text = TextFormat("COLOR  < %s >", colorNames[g->setting[2]]);
+        else text = TextFormat("LEVEL  < %s >", levelNames[g->setting[3]]);
+        drawText(g, text, y + 19, 16, (row == g->selected) ? YELLOW : RAYWHITE);
     }
 
-    /* live preview of the chosen color */
+    /* preview of the chosen color */
     int px = SCREEN_W / 2 - 60, py = 500;
     for (int i = 0; i < 3; i++)
-        drawSegment(px + i * CELL, py, values[2]);
-    drawHead(px + 3 * CELL, py, (Point){ 1, 0 }, values[2]);
+        drawSegment(px + i * CELL, py, g->setting[2]);
+    drawHead(px + 3 * CELL, py, (Point){ 1, 0 }, g->setting[2]);
     drawApple(px + 5 * CELL, py);
 
-    drawCentered(font, "W/S: select   A/D: change", 580, 16, RAYWHITE);
-    drawCentered(font, "PRESS ENTER TO START", 640, 24, YELLOW);
+    drawText(g, "W/S: select   A/D: change", 580, 16, RAYWHITE);
+    drawText(g, "PRESS ENTER TO START", 640, 24, YELLOW);
 }
 
-void drawGame(Font font, const Game *game, int color)
+void drawBoard(Game *g)
 {
-    int left = (SCREEN_W - game->width * CELL) / 2;
-    int top = BAR + (SCREEN_H - BAR - game->height * CELL) / 2;
+    /* top-left corner of the map on the screen */
+    int left = (SCREEN_W - g->width * CELL) / 2;
+    int top = TOP_BAR + (SCREEN_H - TOP_BAR - g->height * CELL) / 2;
 
-    DrawRectangle(left - 8, top - 8, game->width * CELL + 16,
-                  game->height * CELL + 16, (Color){ 60, 60, 64, 255 });
-    for (int y = 0; y < game->height; y++) {
-        for (int x = 0; x < game->width; x++) {
-            int px = left + x * CELL, py = top + y * CELL;
-            drawNoise(px, py, x, y, (x + y) % 2
-                      ? (Color){ 92, 150, 62, 255 }
-                      : (Color){ 102, 162, 68, 255 });
-            if (game->map[y][x] == FOOD) drawApple(px, py);
-            if (game->map[y][x] == OBSTACLE) {
-                drawNoise(px, py, y, x, (Color){ 125, 125, 128, 255 });
-                DrawRectangle(px, py + CELL - PX, CELL, PX, Fade(BLACK, 0.4f));
-                DrawRectangle(px, py, CELL, PX, Fade(WHITE, 0.35f));
-            }
+    DrawRectangle(left - 8, top - 8, g->width * CELL + 16,
+                  g->height * CELL + 16, (Color){ 60, 60, 64, 255 });
+
+    for (int y = 0; y < g->height; y++) {
+        for (int x = 0; x < g->width; x++) {
+            int px = left + x * CELL;
+            int py = top + y * CELL;
+
+            /* checkerboard grass */
+            Color grass = ((x + y) % 2) ? (Color){ 92, 150, 62, 255 }
+                                        : (Color){ 102, 162, 68, 255 };
+            DrawRectangle(px, py, CELL, CELL, grass);
+
+            if (g->map[y][x] == FOOD) drawApple(px, py);
+            if (g->map[y][x] == ROCK) drawRock(px, py);
         }
     }
-    drawSnake(game, left, top, color);
-    drawCentered(font, TextFormat("APPLES %d/%d", game->eaten, WIN_FOOD),
-                 16, 24, RAYWHITE);
 
-    if (game->state != PLAYING) {
+    /* body first, then the head on top */
+    for (int i = g->length - 1; i > 0; i--)
+        drawSegment(left + g->body[i].x * CELL, top + g->body[i].y * CELL,
+                    g->setting[2]);
+    drawHead(left + g->body[0].x * CELL, top + g->body[0].y * CELL,
+             g->dir, g->setting[2]);
+
+    drawText(g, TextFormat("APPLES %d/%d", g->eaten, WIN_FOOD), 16, 24, RAYWHITE);
+
+    if (g->screen == WON || g->screen == LOST) {
         DrawRectangle(0, 0, SCREEN_W, SCREEN_H, Fade(BLACK, 0.7f));
-        drawCentered(font, game->state == WON ? "YOU WIN!" : "GAME OVER",
-                     300, 48, game->state == WON ? YELLOW : RED);
-        drawCentered(font, "ENTER: menu   ESC: quit", 400, 16, RAYWHITE);
+        if (g->screen == WON) drawText(g, "YOU WIN!", 300, 48, YELLOW);
+        else drawText(g, "GAME OVER", 300, 48, RED);
+        drawText(g, "ENTER: menu   ESC: quit", 400, 16, RAYWHITE);
     }
 }
 
-/* ---------- Audio (generated by code, no sound files) ---------- */
-
-/* Build a square-wave tune. A frequency of 0 is a rest.
-   bass may be NULL; otherwise it holds one low note per 4 melody notes. */
-Sound makeTune(const float notes[], const float bass[], int count,
-               float seconds)
+void drawGame(Game *g)
 {
-    int perNote = (int)(RATE * seconds);
-    short *data = malloc(count * perNote * sizeof *data);
-    if (data == NULL) return (Sound){ 0 }; /* play silently */
+    ClearBackground(BLACK);
+    drawBackground();
+    if (g->screen == MENU) drawMenu(g);
+    else drawBoard(g);
+}
+
+/* ================= Sound ================= */
+
+/* Make a sound from a list of notes (frequencies in Hz, 0 = silence).
+   Each note lasts "seconds" and is a square wave that fades out. */
+Sound makeSound(const float notes[], int count, float seconds)
+{
+    int perNote = (int)(SOUND_RATE * seconds);      /* samples per note */
+    int total = count * perNote;
+    short *data = malloc(total * sizeof(short));
+    if (data == NULL) return (Sound){ 0 };          /* play without sound */
+
     for (int n = 0; n < count; n++) {
         for (int i = 0; i < perNote; i++) {
-            float t = (float)i / RATE;
-            float fade = 1.0f - (float)i / perNote; /* avoids clicks */
-            float v = 0;
-            if (notes[n] > 0)
-                v = ((int)(t * notes[n] * 2) % 2 ? -1 : 1) * 5000 * fade;
-            if (bass != NULL)
-                v += ((int)(t * bass[n / 4] * 2) % 2 ? -1 : 1) * 2500 * fade;
-            data[n * perNote + i] = (short)v;
+            float t = (float)i / SOUND_RATE;        /* time inside the note */
+            float fade = 1.0f - (float)i / perNote; /* 1 -> 0, avoids clicks */
+            float value = 0;
+            if (notes[n] > 0) {
+                int high = (int)(t * notes[n] * 2) % 2;   /* flips up/down */
+                value = (high ? -5000 : 5000) * fade;
+            }
+            data[n * perNote + i] = (short)value;
         }
     }
-    Wave wave = { .frameCount = count * perNote, .sampleRate = RATE,
-                  .sampleSize = 16, .channels = 1, .data = data };
-    Sound sound = LoadSoundFromWave(wave); /* makes its own copy */
+
+    Wave w = { .frameCount = total, .sampleRate = SOUND_RATE,
+               .sampleSize = 16, .channels = 1, .data = data };
+    Sound sound = LoadSoundFromWave(w);             /* raylib copies the data */
     free(data);
     return sound;
 }
 
-Audio loadAudio(void)
+void loadSounds(Game *g)
 {
     const float eat[] = { 660, 880, 1320 };
     const float die[] = { 392, 330, 262, 196, 147, 98 };
     const float melody[] = {
-        523, 659, 784, 659,  880, 784, 659, 0,
+        523, 659, 784, 659, 880, 784, 659, 0,
         698, 880, 1047, 880, 784, 659, 587, 0,
         523, 659, 784, 1047, 988, 784, 659, 0,
-        587, 698, 880, 698,  784, 587, 523, 0
+        587, 698, 880, 698, 784, 587, 523, 0
     };
-    const float bass[] = { 131, 165, 175, 131, 131, 165, 147, 131 };
-    Audio audio = {
-        makeTune(eat, NULL, 3, 0.05f),
-        makeTune(die, NULL, 6, 0.13f),
-        makeTune(melody, bass, 32, 0.18f)
-    };
-    SetSoundVolume(audio.music, 0.35f);
-    return audio;
+    g->eatSound = makeSound(eat, 3, 0.05f);
+    g->dieSound = makeSound(die, 6, 0.13f);
+    g->music = makeSound(melody, 32, 0.18f);
+    SetSoundVolume(g->music, 0.35f);
 }
 
-void unloadAudio(Audio audio)
-{
-    UnloadSound(audio.eat);
-    UnloadSound(audio.die);
-    UnloadSound(audio.music);
-}
+/* ================= Setup, update, cleanup ================= */
 
-/* Move the snake and play the matching sound. */
-void updateSnake(Game *game, Audio audio)
+void setupGame(Game *g)
 {
-    int before = game->eaten;
-    moveSnake(game);
-    if (game->eaten > before) PlaySound(audio.eat);
-    if (game->state != PLAYING) StopSound(audio.music);
-    if (game->state == LOST) PlaySound(audio.die);
-}
+    g->screen = MENU;
+    g->selected = 0;
+    g->setting[0] = 20;     /* width  */
+    g->setting[1] = 20;     /* length */
+    g->setting[2] = 0;      /* color  */
+    g->setting[3] = 0;      /* level  */
 
-/* Keep a value inside the allowed map size. */
-int clampSize(int value)
-{
-    if (value < MIN_SIZE) return MIN_SIZE;
-    if (value > MAX_SIZE) return MAX_SIZE;
-    return value;
-}
+    loadSounds(g);
 
-/* Apply a left/right change to the selected menu row. */
-void changeValue(int values[], int row, int step)
-{
-    if (row < 2) {
-        values[row] = clampSize(values[row] + step);
-    } else {
-        int count = row == 2 ? COLOR_COUNT : LEVEL_COUNT;
-        values[row] = (values[row] + step + count) % count;
+    /* use our font if the file exists, otherwise raylib's default font */
+    g->font = GetFontDefault();
+    g->hasFont = FileExists("assets/font.ttf");
+    if (g->hasFont) {
+        g->font = LoadFontEx("assets/font.ttf", 48, NULL, 0);
+        SetTextureFilter(g->font.texture, TEXTURE_FILTER_POINT);
     }
+}
+
+/* Called once per frame. Returns 0 if the program should quit. */
+int updateGame(Game *g)
+{
+    if (g->screen == MENU) {
+        updateMenu(g);
+        if (IsKeyPressed(KEY_ENTER) && !startGame(g))
+            return 0;
+    } else if (g->screen == PLAYING) {
+        readMoveKeys(g);
+        g->timer += GetFrameTime();
+        if (g->timer >= g->tick) {
+            g->timer = 0;
+            moveSnake(g);
+        }
+    } else if (IsKeyPressed(KEY_ENTER)) {       /* WON or LOST */
+        freeGame(g);
+        g->screen = MENU;
+    }
+
+    /* loop the music in the menu and while playing */
+    if ((g->screen == MENU || g->screen == PLAYING) && !IsSoundPlaying(g->music))
+        PlaySound(g->music);
+    return 1;
+}
+
+void closeGame(Game *g)
+{
+    if (g->screen != MENU) freeGame(g);
+    if (g->hasFont) UnloadFont(g->font);
+    UnloadSound(g->eatSound);
+    UnloadSound(g->dieSound);
+    UnloadSound(g->music);
 }
 
 int main(void)
@@ -500,63 +538,18 @@ int main(void)
     InitWindow(SCREEN_W, SCREEN_H, "Block Snake");
     SetTargetFPS(60);
     InitAudioDevice();
-    Audio audio = loadAudio();
 
-    /* Use our font if present, otherwise raylib's default font. */
-    Font font = GetFontDefault();
-    int customFont = FileExists(FONT_FILE);
-    if (customFont) {
-        font = LoadFontEx(FONT_FILE, 48, NULL, 0);
-        SetTextureFilter(font.texture, TEXTURE_FILTER_POINT);
-    }
-
-    int values[MENU_ROWS] = { 20, 20, 0, 0 }; /* width, length, color, level */
-    int selected = 0;
-    int inMenu = 1;
-    float timer = 0;
     Game game;
+    setupGame(&game);
 
-    while (!WindowShouldClose()) { /* ESC or close button */
-        if (inMenu) {
-            if (IsKeyPressed(KEY_W))
-                selected = (selected + MENU_ROWS - 1) % MENU_ROWS;
-            if (IsKeyPressed(KEY_S))
-                selected = (selected + 1) % MENU_ROWS;
-            int step = IsKeyPressed(KEY_D) - IsKeyPressed(KEY_A);
-            changeValue(values, selected, step);
-            if (IsKeyPressed(KEY_ENTER)) {
-                if (!initGame(&game, values[0], values[1], values[3])) break;
-                inMenu = 0;
-                timer = 0;
-                while (GetKeyPressed() != 0) { } /* drop menu keys */
-            }
-        } else if (game.state == PLAYING) {
-            handleInput(&game);
-            timer += GetFrameTime();
-            if (timer >= game.tick) {
-                timer = 0;
-                updateSnake(&game, audio);
-            }
-        } else if (IsKeyPressed(KEY_ENTER)) {
-            freeGame(&game);
-            inMenu = 1;
-        }
-
-        /* loop the music except on the result screen */
-        if ((inMenu || game.state == PLAYING) && !IsSoundPlaying(audio.music))
-            PlaySound(audio.music);
-
+    while (!WindowShouldClose()) {      /* ESC or the close button */
+        if (!updateGame(&game)) break;
         BeginDrawing();
-        ClearBackground((Color){ 24, 38, 30, 255 });
-        drawBackground();
-        if (inMenu) drawMenu(font, values, selected);
-        else drawGame(font, &game, values[2]);
+        drawGame(&game);
         EndDrawing();
     }
 
-    if (!inMenu) freeGame(&game);
-    if (customFont) UnloadFont(font);
-    unloadAudio(audio);
+    closeGame(&game);
     CloseAudioDevice();
     CloseWindow();
     return 0;
