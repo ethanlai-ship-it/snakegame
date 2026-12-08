@@ -13,7 +13,7 @@
 #define SOUND_RATE 22050        /* audio samples per second */
 
 /* What a map cell can contain */
-enum { EMPTY, SNAKE, FOOD, ROCK };
+enum { EMPTY, SNAKE, FOOD, ROCK, BONUS };
 
 /* Which screen we are on */
 enum { MENU, PLAYING, WON, LOST };
@@ -40,10 +40,17 @@ typedef struct {
     float tick;             /* seconds per move (smaller = faster) */
     float timer;            /* time since the last move */
 
+    /* power-ups */
+    int lives;              /* extra lives (each saves us from one crash) */
+    float boostTime;        /* seconds of speed-up left */
+    int bonusOnMap;         /* 1 while a bonus star is on the map */
+    const char *message;    /* text shown after getting a power-up */
+    float messageTime;      /* seconds left to show the message */
+
     /* font and sounds */
     Font font;
     int hasFont;
-    Sound eatSound, dieSound, music;
+    Sound eatSound, dieSound, bonusSound, music;
 } Game;
 
 /* ================= Map ================= */
@@ -108,6 +115,10 @@ int startGame(Game *g)
     g->length = 1;
     g->dir = (Point){ 0, 0 };           /* stand still until the first key */
     g->next = (Point){ 0, 0 };
+    g->lives = 0;
+    g->boostTime = 0;
+    g->bonusOnMap = 0;
+    g->messageTime = 0;
     g->screen = PLAYING;
 
     /* rocks */
@@ -156,6 +167,43 @@ void readMoveKeys(Game *g)
     if (IsKeyPressed(KEY_D)) turn(g, 1, 0);
 }
 
+/* Give the player a random power-up (called when a bonus star is eaten). */
+void applyBonus(Game *g)
+{
+    int kind = rand() % 3;          /* 0 = speed, 1 = shrink, 2 = extra life */
+
+    PlaySound(g->bonusSound);
+    g->messageTime = 2;
+    if (kind == 0) {
+        g->boostTime = 5;           /* moves twice as fast for 5 seconds */
+        g->message = "SPEED UP!";
+    } else if (kind == 1) {
+        int newLength = (g->length + 1) / 2;    /* cut the body in half */
+        for (int i = newLength; i < g->length; i++)
+            g->map[g->body[i].y][g->body[i].x] = EMPTY;
+        g->length = newLength;
+        g->message = "SHRINK!";
+    } else {
+        g->lives++;
+        g->message = "EXTRA LIFE!";
+    }
+}
+
+/* The snake hit something: use an extra life if we have one, else lose. */
+void crash(Game *g)
+{
+    if (g->lives > 0) {
+        g->lives--;
+        g->dir = (Point){ 0, 0 };   /* stop and wait for a new direction */
+        g->next = (Point){ 0, 0 };
+        g->message = "LIFE USED!";
+        g->messageTime = 2;
+        PlaySound(g->dieSound);
+    } else {
+        finishRound(g, LOST);
+    }
+}
+
 /* Move the snake one cell. */
 void moveSnake(Game *g)
 {
@@ -166,25 +214,26 @@ void moveSnake(Game *g)
 
     /* hit the wall */
     if (head.x < 0 || head.x >= g->width || head.y < 0 || head.y >= g->height) {
-        finishRound(g, LOST);
+        crash(g);
         return;
     }
 
-    int ate = (g->map[head.y][head.x] == FOOD);
-    if (ate) {
-        g->length++;
-    } else {
-        /* the tail leaves its cell first, so the head may move into it */
-        Point tail = g->body[g->length - 1];
-        g->map[tail.y][tail.x] = EMPTY;
-    }
-
-    /* hit a rock or itself */
     int target = g->map[head.y][head.x];
-    if (target == SNAKE || target == ROCK) {
-        finishRound(g, LOST);
+    Point tail = g->body[g->length - 1];
+    int ateFood = (target == FOOD);
+
+    /* hit a rock or itself (the tail cell is free if the tail is leaving) */
+    int hitTail = (head.x == tail.x && head.y == tail.y);
+    if (target == ROCK || (target == SNAKE && (ateFood || !hitTail))) {
+        crash(g);
         return;
     }
+
+    /* the snake really moves now */
+    if (ateFood)
+        g->length++;                        /* keep the tail: snake grows */
+    else
+        g->map[tail.y][tail.x] = EMPTY;     /* the tail leaves its cell   */
 
     /* every body part moves to where the part in front of it was */
     for (int i = g->length - 1; i > 0; i--)
@@ -192,13 +241,24 @@ void moveSnake(Game *g)
     g->body[0] = head;
     g->map[head.y][head.x] = SNAKE;
 
-    if (ate) {
+    if (target == BONUS) {
+        g->bonusOnMap = 0;
+        applyBonus(g);
+    }
+
+    if (ateFood) {
         g->eaten++;
         PlaySound(g->eatSound);
-        if (g->eaten >= WIN_FOOD)
+        if (g->eaten >= WIN_FOOD) {
             finishRound(g, WON);
-        else
+        } else {
             placeRandom(g, FOOD);
+            /* 35% chance to also drop a bonus star (only one at a time) */
+            if (!g->bonusOnMap && rand() % 100 < 35) {
+                placeRandom(g, BONUS);
+                g->bonusOnMap = 1;
+            }
+        }
     }
 }
 
@@ -287,6 +347,33 @@ void drawApple(int px, int py)
             else if (letter == 'g') c = (Color){ 110, 200, 60, 255 }; /* leaf      */
             else continue;                                            /* '.' = empty */
             DrawRectangle(px + col * 3, py + row * 3, 3, 3, c);
+        }
+    }
+}
+
+/* Bonus star: blinks between gold and white. */
+void drawBonus(int px, int py)
+{
+    const char *picture[8] = {
+        "...kk...",
+        "..kyyk..",
+        "kkkyykkk",
+        "kyyyyyyk",
+        ".kyyyyk.",
+        ".kyykyk.",
+        "kyk..kyk",
+        "kk....kk"
+    };
+    Color gold = ((int)(GetTime() * 4) % 2) ? (Color){ 255, 214, 60, 255 }
+                                            : (Color){ 255, 250, 200, 255 };
+    for (int row = 0; row < 8; row++) {
+        for (int col = 0; col < 8; col++) {
+            char letter = picture[row][col];
+            if (letter == 'k')
+                DrawRectangle(px + col * 3, py + row * 3, 3, 3,
+                              (Color){ 110, 60, 20, 255 });
+            else if (letter == 'y')
+                DrawRectangle(px + col * 3, py + row * 3, 3, 3, gold);
         }
     }
 }
@@ -401,6 +488,7 @@ void drawBoard(Game *g)
 
             if (g->map[y][x] == FOOD) drawApple(px, py);
             if (g->map[y][x] == ROCK) drawRock(px, py);
+            if (g->map[y][x] == BONUS) drawBonus(px, py);
         }
     }
 
@@ -411,7 +499,12 @@ void drawBoard(Game *g)
     drawHead(left + g->body[0].x * CELL, top + g->body[0].y * CELL,
              g->dir, g->setting[2]);
 
-    drawText(g, TextFormat("APPLES %d/%d", g->eaten, WIN_FOOD), 16, 24, RAYWHITE);
+    drawText(g, TextFormat("APPLES %d/%d   LIFE %d", g->eaten, WIN_FOOD,
+                           g->lives), 10, 22, RAYWHITE);
+    if (g->messageTime > 0)
+        drawText(g, g->message, 38, 16, YELLOW);
+    else if (g->boostTime > 0)
+        drawText(g, TextFormat("SPEED UP %.0f", g->boostTime), 38, 16, YELLOW);
 
     if (g->screen == WON || g->screen == LOST) {
         DrawRectangle(0, 0, SCREEN_W, SCREEN_H, Fade(BLACK, 0.7f));
@@ -463,6 +556,7 @@ Sound makeSound(const float notes[], int count, float seconds)
 void loadSounds(Game *g)
 {
     const float eat[] = { 660, 880, 1320 };
+    const float bonus[] = { 523, 659, 784, 1047 };
     const float die[] = { 392, 330, 262, 196, 147, 98 };
     const float melody[] = {
         523, 659, 784, 659, 880, 784, 659, 0,
@@ -472,6 +566,7 @@ void loadSounds(Game *g)
     };
     g->eatSound = makeSound(eat, 3, 0.05f);
     g->dieSound = makeSound(die, 6, 0.13f);
+    g->bonusSound = makeSound(bonus, 4, 0.06f);
     g->music = makeSound(melody, 32, 0.18f);
     SetSoundVolume(g->music, 0.35f);
 }
@@ -507,8 +602,14 @@ int updateGame(Game *g)
             return 0;
     } else if (g->screen == PLAYING) {
         readMoveKeys(g);
-        g->timer += GetFrameTime();
-        if (g->timer >= g->tick) {
+        float dt = GetFrameTime();
+        g->timer += dt;
+        if (g->boostTime > 0) g->boostTime -= dt;
+        if (g->messageTime > 0) g->messageTime -= dt;
+
+        float tick = g->tick;
+        if (g->boostTime > 0) tick = g->tick / 2;   /* speed-up power-up */
+        if (g->timer >= tick) {
             g->timer = 0;
             moveSnake(g);
         }
@@ -529,6 +630,7 @@ void closeGame(Game *g)
     if (g->hasFont) UnloadFont(g->font);
     UnloadSound(g->eatSound);
     UnloadSound(g->dieSound);
+    UnloadSound(g->bonusSound);
     UnloadSound(g->music);
 }
 
